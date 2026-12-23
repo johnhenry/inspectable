@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Own getters are no longer invoked** on array elements and properties, error properties (including while the engine formats the stack), function and constructor `name`, or by `toTable()`.
+- **Own getters are no longer invoked** on array elements and properties, error properties (including while the engine formats the stack), function and constructor `name`, `Symbol.toStringTag`, or by `toTable()`.
 - **Previews are bounded** for error messages and names, symbols, bigints, object keys, URLs, regexps, function names and parameter lists, and `<threw …>` messages. `maxString` (or `maxSource` for parameter lists) cuts them, ending in `…`.
 - **`toTable()`** no longer overflows the stack on large arrays of arrays, and returns `undefined` for data it can't read instead of throwing.
 - **`<value-inspector>`** applies `value`, `expand` and `renderValue` set before the element was defined.

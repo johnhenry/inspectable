@@ -163,7 +163,8 @@ function functionInfo(fn, maxSource, maxString) {
 
 const isModuleNamespace = (value) => {
   try {
-    return Object.prototype.toString.call(value) === "[object Module]";
+    // toString reads Symbol.toStringTag; a real namespace has it as a plain value.
+    return !isOwnAccessor(value, Symbol.toStringTag) && Object.prototype.toString.call(value) === "[object Module]";
   } catch {
     return false;
   }

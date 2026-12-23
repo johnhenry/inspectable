@@ -252,9 +252,10 @@ test("own getters on errors are not invoked, including through the engine's stac
   assert.match(serialize(new TypeError("plain")).source, /TypeError: plain\n\s+at /);
 });
 
-test("own `name` and `nodeType` getters are not invoked", () => {
+test("own `name`, `nodeType` and `Symbol.toStringTag` getters are not invoked", () => {
   const c = counting();
   serialize(c.define(function f() {}, "name"));
+  serialize(c.define({}, Symbol.toStringTag));
   const Sneaky = class { static get name() { c.calls++; return "x"; } };
   serialize(Sneaky);
   assert.equal(serialize(new Sneaky()).name, "Object");
