@@ -185,3 +185,22 @@ test("<value-inspector> takes a renderValue property and re-renders", () => {
   inspector.renderValue = undefined;
   assert.doesNotMatch(inspector.shadowRoot.textContent, /BYTES1/);
 });
+
+test("properties set before the element is defined are applied on upgrade", () => {
+  const node = document.createElement("late-inspector");
+  document.body.append(node);
+  const expand = async () => undefined;
+  const renderValue = (p) => (p.type === "number" ? document.createTextNode("custom") : null);
+  node.value = serialize(42);
+  node.expand = expand;
+  node.renderValue = renderValue;
+  const Late = mod.defineValueInspector("late-inspector");
+  window.customElements.upgrade?.(node);
+  assert.ok(node instanceof Late, "upgraded");
+  assert.equal(Object.hasOwn(node, "value"), false);
+  assert.equal(node.value.value, 42);
+  assert.equal(node.expand, expand);
+  assert.equal(node.renderValue, renderValue);
+  assert.match(node.shadowRoot.textContent, /custom/);
+  node.remove();
+});

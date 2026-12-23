@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Own getters are no longer invoked** on array elements and properties, error properties (including while the engine formats the stack), function and constructor `name`, or by `toTable()`.
+- **Previews are bounded** for error messages and names, symbols, bigints, object keys, URLs, regexps, function names and parameter lists, and `<threw …>` messages. `maxString` (or `maxSource` for parameter lists) cuts them, ending in `…`.
+- **`toTable()`** no longer overflows the stack on large arrays of arrays, and returns `undefined` for data it can't read instead of throwing.
+- **`<value-inspector>`** applies `value`, `expand` and `renderValue` set before the element was defined.
+- **Function text** is no longer cut short when a parameter default contains parentheses, and such arrow functions report `kind: "arrow"`.
+- **`promiseState()`** clears its timer once the promise settles, so a long `wait` no longer keeps Node running.
+- Dev only: happy-dom `^21.0.4` (#5).
+
 ## 0.1.0 (2026-10-20)
 
 - **Binary values carry their bytes.** `arraybuffer`, `dataview` and `typedarray` previews gain `byteLength`, `bytes` (the first `maxBytes` bytes, default 256, each 0-255) and `bytesMore`; `maxBytes: 0` omits them. Clone-safe, so a hex view can be drawn on the other side of a Worker. Fixes #1.
