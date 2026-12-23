@@ -90,7 +90,7 @@ Types: `undefined` `null` `boolean` `number` `bigint` `string` `symbol` `functio
 | `inspector.expand(handle, options)` | `{ entries, more }` one level down, or `undefined` once released. |
 | `inspector.release(scope?)` | Drop every handle (or one scope's) so the values can be garbage collected. `inspector.size` counts live handles. |
 | `serialize(value, options)` | Stateless preview; no handles in the output. |
-| `toTable(value, { maxRows = 1000, maxColumns = 50 })` | `{ columns, index, rows, total }` for an array of objects, an array of arrays, or an object of objects; `undefined` otherwise. Cells are JSON primitives. |
+| `toTable(value, { maxRows = 1000, maxColumns = 50 })` | `{ columns, index, rows, total }` for an array of objects, an array of arrays, or an object of objects; `undefined` otherwise, including when the data can't be read (a revoked or throwing Proxy). Cells are JSON primitives; a getter cell reads `"(…)"` without being called, and a getter in place of a row means there is no table. |
 | `promiseState(promise, { wait = 0 })` | `{ state: "fulfilled", value }`, `{ state: "rejected", reason }` or `{ state: "pending" }` after one macrotask turn. |
 
 `@johnhenry/inspectable/serialize` is the same serializer as a single file with no imports, for shipping into a Worker or sandbox as source text (for example `sandbox.defineModule("inspectable", source)` in [andbox](https://github.com/johnhenry/andbox), or `?raw` in a bundler).
@@ -118,9 +118,9 @@ inspectable sits on a boundary: it reads values produced by code you may not tru
 
 - **Rendering never interprets text as markup.** Every label, key, string, function source and error stack is set with `textContent`; nothing is assigned through `innerHTML` or an equivalent sink, and no URL from a preview is ever loaded. A preview built from hostile data renders as inert text (covered by the "hostile strings render as text" test).
 - **Previews are plain data.** The output contains only strings, finite numbers, booleans, arrays and plain objects, so it is safe to `structuredClone`, `JSON.stringify` and `postMessage`.
-- **Own getters are not invoked.** Accessor properties are reported as `getter` without calling them (example 02).
-- **A throwing value can't sink the preview.** Any exception while reading a value (a revoked Proxy, a throwing trap) becomes an `unreadable` node.
-- **Output is bounded** by `depth`, `maxEntries`, `maxString` and `maxSource`.
+- **Own getters are not invoked.** Accessor properties of objects, arrays and errors are reported as `getter` without calling them (example 02), and `toTable()` does not call them either. An error with an own `name`, `message` or `stack` getter is previewed without its stack, since producing it could call them.
+- **A throwing value can't sink the preview.** Any exception while reading a value (a revoked Proxy, a throwing trap) becomes an `unreadable` node; `toTable()` returns `undefined`.
+- **Previews are bounded** by `depth`, `maxEntries`, `maxString` (strings, keys, names, error messages, symbols, bigints, URLs, regexps), `maxSource` (function source and parameter lists, element markup; four times it for error stacks) and `maxBytes`. A cut string ends in `…`.
 
 **What is still yours:**
 

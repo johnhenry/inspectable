@@ -65,6 +65,6 @@
     "node": ">=26.0.0"
   },
   "devDependencies": {
-    "happy-dom": "^20.14.6"
+    "happy-dom": "^21.0.4"
   }
 }

@@ -52,7 +52,7 @@ const ctorName = (value) => {
     const proto = Object.getPrototypeOf(value);
     if (proto === null) return "Object";
     const ctor = proto?.constructor;
-    return typeof ctor === "function" && typeof ctor.name === "string" && ctor.name ? ctor.name : "Object";
+    return typeof ctor === "function" && !isOwnAccessor(ctor, "name") && typeof ctor.name === "string" && ctor.name ? ctor.name : "Object";
   } catch {
     return "Object";
   }
@@ -64,7 +64,81 @@ const quote = (s) => `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/
 
 const numberText = (n) => (Object.is(n, -0) ? "-0" : String(n));
 
-function functionInfo(fn, maxSource) {
+/** True when `key` is an own accessor of `obj`: reading it would run code. */
+const isOwnAccessor = (obj, key) => {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc !== undefined && !("value" in desc);
+};
+
+/** Read a property without running an own getter (GETTER stands in for one). Proxy traps can still throw. */
+const ownValue = (obj, key) => {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (!desc) return obj[key];
+  return "value" in desc ? desc.value : GETTER;
+};
+
+// V8 puts `stack` on each error as an own accessor, the same function every
+// time. That one is the engine's, not the value's.
+const STACK_GETTER = Object.getOwnPropertyDescriptor(new Error(), "stack")?.get;
+
+/** An error's stack, or "" when getting it would run an own getter. */
+function errorStack(error) {
+  const desc = Object.getOwnPropertyDescriptor(error, "stack");
+  if (desc && !("value" in desc) && desc.get !== STACK_GETTER) return "";
+  // Formatting the stack reads `name` and `message`.
+  if (isOwnAccessor(error, "name") || isOwnAccessor(error, "message")) return "";
+  return String(error.stack ?? "");
+}
+
+/** The `<threw …>` text of an unreadable value. */
+const threwText = (error, max) => {
+  let message;
+  try {
+    message = String(error?.message ?? error);
+  } catch {
+    message = "?";
+  }
+  return `<threw ${truncate(message, max)}>`;
+};
+
+/**
+ * The parameter list of a function's source: what is between the first "(" and
+ * its matching ")", skipping strings, comments and regular expressions.
+ * `end` is the index just past the ")".
+ */
+function paramList(source) {
+  const skip = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|'(?:\\[\s\S]|[^'\\\n])*'|"(?:\\[\s\S]|[^"\\\n])*"|`(?:\\[\s\S]|[^`\\])*`/y;
+  const regexp = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\//y;
+  let depth = 0;
+  let start = 0;
+  let last = ""; // the previous significant character: tells a regexp from a division
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    if (c === "/" || c === "'" || c === '"' || c === "`") {
+      skip.lastIndex = i;
+      let m = skip.exec(source);
+      const comment = m !== null && c === "/";
+      if (!m && c === "/" && /^[=(,:[!&|?{};>+*-]?$/.test(last)) {
+        regexp.lastIndex = i;
+        m = regexp.exec(source);
+      }
+      if (m) {
+        i += m[0].length - 1;
+        if (!comment) last = c === "/" ? ")" : c;
+        continue;
+      }
+    }
+    if (c === "(") {
+      if (depth++ === 0) start = i + 1;
+    } else if (c === ")" && depth > 0 && --depth === 0) {
+      return { params: source.slice(start, i), end: i + 1 };
+    }
+    if (!/\s/.test(c)) last = c;
+  }
+  return null;
+}
+
+function functionInfo(fn, maxSource, maxString) {
   let source = "";
   try {
     source = Function.prototype.toString.call(fn);
@@ -74,26 +148,23 @@ function functionInfo(fn, maxSource) {
   const isClass = /^class[\s{]/.test(source);
   const isAsync = /^async[\s(]/.test(source);
   const isGenerator = /^(async\s+)?function\s*\*/.test(source);
-  const isArrow = !isClass && /^(async\s*)?(\([^)]*\)|[\w$]+)\s*=>/.test(source);
-  const name = fn.name || "";
-  const params = (() => {
-    const m = source.match(/^[^(]*\(([^)]*)\)/);
-    if (isArrow) {
-      const a = source.match(/^(?:async\s*)?(\([^)]*\)|[\w$]+)\s*=>/);
-      return a ? a[1].replace(/^\(|\)$/g, "") : "";
-    }
-    return m ? m[1] : "";
-  })();
+  const single = isClass ? null : source.match(/^(?:async\s*)?([\w$]+)\s*=>/);
+  const list = isClass || single ? null : paramList(source);
+  const isArrow = Boolean(single) || (Boolean(list) && /^(async\s*)?\(/.test(source) && /^(?:\s|\/\*[\s\S]*?\*\/)*=>/.test(source.slice(list.end)));
+  const ownName = isOwnAccessor(fn, "name") ? "" : fn.name;
+  const name = typeof ownName === "string" ? truncate(ownName, maxString) : "";
+  const params = truncate((single ? single[1] : (list?.params ?? "")).trim(), maxSource);
   let text;
   if (isClass) text = `class ${name || "(anonymous)"}`;
-  else if (isArrow) text = `${isAsync ? "async " : ""}(${params.trim()}) => …`;
-  else text = `${isAsync ? "async " : ""}ƒ${isGenerator ? "*" : ""} ${name || "(anonymous)"}(${params.trim()})`;
+  else if (isArrow) text = `${isAsync ? "async " : ""}(${params}) => …`;
+  else text = `${isAsync ? "async " : ""}ƒ${isGenerator ? "*" : ""} ${name || "(anonymous)"}(${params})`;
   return { text, name, source: truncate(source, maxSource), kind: isClass ? "class" : isArrow ? "arrow" : isGenerator ? "generator" : isAsync ? "async" : "function" };
 }
 
 const isModuleNamespace = (value) => {
   try {
-    return Object.prototype.toString.call(value) === "[object Module]";
+    // toString reads Symbol.toStringTag; a real namespace has it as a plain value.
+    return !isOwnAccessor(value, Symbol.toStringTag) && Object.prototype.toString.call(value) === "[object Module]";
   } catch {
     return false;
   }
@@ -102,10 +173,10 @@ const isModuleNamespace = (value) => {
 const isElementLike = (value) =>
   typeof value === "object" &&
   value !== null &&
-  typeof value.nodeType === "number" &&
-  typeof value.nodeName === "string" &&
   typeof globalThis.Node === "function" &&
-  value instanceof globalThis.Node;
+  value instanceof globalThis.Node &&
+  typeof value.nodeType === "number" &&
+  typeof value.nodeName === "string";
 
 /**
  * Create an inspector with a handle registry for lazy expansion.
@@ -132,11 +203,11 @@ export function createInspector(defaults = {}) {
         more++;
         return;
       }
-      out.push({ key, value: node(child, depth, seen, opts, scope) });
+      out.push({ key: truncate(key, opts.maxString), value: node(child, depth, seen, opts, scope) });
     };
     const safeGet = (obj, key) => {
       try {
-        return obj[key];
+        return ownValue(obj, key);
       } catch (error) {
         return { [UNREADABLE]: error };
       }
@@ -167,9 +238,11 @@ export function createInspector(defaults = {}) {
       let i = 0;
       for (const v of value) push(String(i++), v);
     } else if (type === "error") {
-      push("message", value.message);
-      if (value.cause !== undefined) push("cause", value.cause);
-      if (Array.isArray(value.errors)) push("errors", value.errors);
+      push("message", safeGet(value, "message"));
+      const cause = safeGet(value, "cause");
+      if (cause !== undefined) push("cause", cause);
+      const errors = safeGet(value, "errors");
+      if (errors === GETTER || Array.isArray(errors)) push("errors", errors);
       for (const key of Object.keys(value)) if (!["message", "cause", "errors", "stack"].includes(key)) push(key, safeGet(value, key));
     } else {
       // Plain objects, class instances, module namespaces.
@@ -187,10 +260,10 @@ export function createInspector(defaults = {}) {
           desc = undefined;
         }
         if (desc && !desc.enumerable && type !== "module") continue;
-        const label = typeof key === "symbol" ? `[${String(key)}]` : key;
+        const label = truncate(typeof key === "symbol" ? `[${String(key)}]` : key, opts.maxString);
         if (desc && "get" in desc && !("value" in desc)) {
           if (out.length >= limit) more++;
-          else out.push({ key: label, value: { type: "getter", text: "(…)" } });
+          else out.push({ key: label, value: node(GETTER, depth, seen, opts, scope) });
           continue;
         }
         push(label, desc ? desc.value : safeGet(value, key));
@@ -205,14 +278,15 @@ export function createInspector(defaults = {}) {
     try {
       return nodeUnsafe(value, depth, seen, opts, scope);
     } catch (error) {
-      return { type: "unreadable", text: `<threw ${String(error?.message ?? error)}>` };
+      return { type: "unreadable", text: threwText(error, opts.maxString) };
     }
   }
 
   function nodeUnsafe(value, depth, seen, opts, scope) {
     if (value === HOLE) return { type: "undefined", text: "<empty>" };
+    if (value === GETTER) return { type: "getter", text: "(…)" };
     if (value && typeof value === "object" && UNREADABLE in value) {
-      return { type: "unreadable", text: `<threw ${String(value[UNREADABLE]?.message ?? value[UNREADABLE])}>` };
+      return { type: "unreadable", text: threwText(value[UNREADABLE], opts.maxString) };
     }
     switch (typeof value) {
       case "undefined":
@@ -224,16 +298,16 @@ export function createInspector(defaults = {}) {
           ? { type: "number", text: String(value), value }
           : { type: "number", text: numberText(value) };
       case "bigint":
-        return { type: "bigint", text: `${value}n` };
+        return { type: "bigint", text: truncate(`${value}n`, opts.maxString) };
       case "string": {
         const shown = truncate(value, opts.maxString);
         const cut = value.length > opts.maxString ? value.length - opts.maxString : 0;
         return { type: "string", text: quote(shown), value: shown, size: value.length, ...(cut ? { more: cut } : {}) };
       }
       case "symbol":
-        return { type: "symbol", text: String(value) };
+        return { type: "symbol", text: truncate(String(value), opts.maxString) };
       case "function": {
-        const info = functionInfo(value, opts.maxSource);
+        const info = functionInfo(value, opts.maxSource, opts.maxString);
         const out = { type: "function", text: info.text, name: info.name, source: info.source, kind: info.kind };
         // Functions carry own properties too (static members, attached data); only expand on request.
         let ownKeys = [];
@@ -248,11 +322,11 @@ export function createInspector(defaults = {}) {
     }
     if (value === null) return { type: "null", text: "null" };
 
-    if (seen.includes(value)) return { type: "circular", text: "[Circular]", name: ctorName(value) };
+    if (seen.includes(value)) return { type: "circular", text: "[Circular]", name: truncate(ctorName(value), opts.maxString) };
 
     let type = "object";
     let text;
-    let name = ctorName(value);
+    let name = truncate(ctorName(value), opts.maxString);
     let size;
     let extra = {};
     try {
@@ -273,12 +347,14 @@ export function createInspector(defaults = {}) {
         text = Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
         return { type, text, name };
       } else if (value instanceof RegExp) {
-        return { type: "regexp", text: String(value), name };
+        return { type: "regexp", text: truncate(String(value), opts.maxString), name };
       } else if (value instanceof Error) {
         type = "error";
-        name = value.name || name;
-        text = `${name}: ${value.message}`;
-        extra = { source: truncate(String(value.stack ?? ""), opts.maxSource * 4) };
+        const own = isOwnAccessor(value, "name") ? "" : value.name;
+        if (own) name = truncate(String(own), opts.maxString);
+        const message = ownValue(value, "message");
+        text = truncate(`${name}: ${message === GETTER ? "(…)" : message}`, opts.maxString);
+        extra = { source: truncate(errorStack(value), opts.maxSource * 4) };
       } else if (typeof Promise === "function" && value instanceof Promise) {
         // Its state can't be read synchronously; promiseState() can.
         return { type: "promise", text: "Promise", name };
@@ -292,7 +368,7 @@ export function createInspector(defaults = {}) {
       } else if (value instanceof DataView) {
         return { type: "dataview", text: `DataView(${value.byteLength})`, name, size: value.byteLength, ...binaryInfo(value, opts.maxBytes) };
       } else if (typeof URL === "function" && value instanceof URL) {
-        return { type: "url", text: value.href, name };
+        return { type: "url", text: truncate(value.href, opts.maxString), name };
       } else if (value instanceof WeakMap || value instanceof WeakSet || (typeof WeakRef === "function" && value instanceof WeakRef)) {
         return { type: "weak", text: `${name} {}`, name };
       } else if (isModuleNamespace(value)) {
@@ -305,7 +381,7 @@ export function createInspector(defaults = {}) {
         const tag = String(el.nodeName).toLowerCase();
         const id = el.id ? `#${el.id}` : "";
         const cls = typeof el.className === "string" && el.className ? `.${el.className.trim().split(/\s+/).join(".")}` : "";
-        return { type: "element", text: el.nodeType === 1 ? `<${tag}${id}${cls}>` : tag, name, source: truncate(String(el.outerHTML ?? el.textContent ?? ""), opts.maxSource) };
+        return { type: "element", text: truncate(el.nodeType === 1 ? `<${tag}${id}${cls}>` : tag, opts.maxString), name, source: truncate(String(el.outerHTML ?? el.textContent ?? ""), opts.maxSource) };
       } else {
         let count = 0;
         try {
@@ -317,7 +393,7 @@ export function createInspector(defaults = {}) {
         text = name === "Object" ? `{${count ? "…" : ""}}` : `${name} {${count ? "…" : ""}}`;
       }
     } catch (error) {
-      return { type: "unreadable", text: `<threw ${String(error?.message ?? error)}>` };
+      return { type: "unreadable", text: threwText(error, opts.maxString) };
     }
 
     const out = { type, text, name, ...(size !== undefined ? { size } : {}), ...extra };
@@ -371,6 +447,7 @@ export function createInspector(defaults = {}) {
 
 const HOLE = Symbol("hole");
 const UNREADABLE = Symbol("unreadable");
+const GETTER = Symbol("getter");
 
 /** Stateless preview: no handles are kept, so nothing past `depth` can be expanded later. */
 export function serialize(value, opts = {}) {
@@ -390,30 +467,48 @@ function strip(node) {
 /** Settle a promise's state without waiting on it: "fulfilled" / "rejected" / "pending" after one macrotask turn. */
 export async function promiseState(promise, { wait = 0 } = {}) {
   const PENDING = Symbol("pending");
-  const timer = new Promise((resolve) => setTimeout(() => resolve(PENDING), wait));
+  let id;
+  const timer = new Promise((resolve) => {
+    id = setTimeout(() => resolve(PENDING), wait);
+  });
   try {
     const result = await Promise.race([promise, timer]);
     return result === PENDING ? { state: "pending" } : { state: "fulfilled", value: result };
   } catch (reason) {
     return { state: "rejected", reason };
+  } finally {
+    clearTimeout(id);
   }
 }
 
 /**
  * A rows/columns view of tabular data (an array of objects, an array of
  * arrays, or an object of objects), JSON-safe, for table and chart renderers.
- * Returns `undefined` when the value isn't table-shaped.
+ * Returns `undefined` when the value isn't table-shaped or can't be read (a
+ * revoked or throwing Proxy). Own getters aren't invoked: a getter cell reads
+ * "(…)", and a getter in place of a row means there is no table.
  */
-export function toTable(value, { maxRows = 1000, maxColumns = 50 } = {}) {
+export function toTable(value, options) {
+  try {
+    return tableOf(value, options);
+  } catch {
+    return undefined;
+  }
+}
+
+function tableOf(value, { maxRows = 1000, maxColumns = 50 } = {}) {
   let rows;
   let index = null;
-  if (Array.isArray(value)) rows = value;
-  else if (value && typeof value === "object" && Object.values(value).every((v) => v && typeof v === "object")) {
+  if (Array.isArray(value)) {
+    rows = new Array(value.length); // holes stay holes
+    for (let i = 0; i < value.length; i++) if (i in value) rows[i] = ownValue(value, i);
+  } else if (value && typeof value === "object") {
     index = Object.keys(value);
-    rows = Object.values(value);
+    rows = index.map((key) => ownValue(value, key));
   } else return undefined;
   if (!rows.length || !rows.every((r) => r !== null && typeof r === "object")) return undefined;
   const cell = (v) => {
+    if (v === GETTER) return "(…)";
     if (v === null || typeof v === "boolean" || typeof v === "string") return v;
     if (typeof v === "number") return Number.isFinite(v) ? v : String(v);
     if (v === undefined) return null;
@@ -422,7 +517,8 @@ export function toTable(value, { maxRows = 1000, maxColumns = 50 } = {}) {
   const arrayRows = rows.every(Array.isArray);
   const columns = [];
   if (arrayRows) {
-    const width = Math.min(maxColumns, Math.max(...rows.map((r) => r.length)));
+    // A loop, not Math.max(...lengths): spreading a large array overflows the stack.
+    const width = Math.min(maxColumns, rows.reduce((max, r) => Math.max(max, r.length), 0));
     for (let i = 0; i < width; i++) columns.push(String(i));
   } else {
     for (const row of rows) {
@@ -435,7 +531,7 @@ export function toTable(value, { maxRows = 1000, maxColumns = 50 } = {}) {
   return {
     columns,
     index: index ? index.slice(0, maxRows) : null,
-    rows: shown.map((row) => columns.map((c) => cell(arrayRows ? row[Number(c)] : row[c]))),
+    rows: shown.map((row) => columns.map((c) => cell(ownValue(row, arrayRows ? Number(c) : c)))),
     total: rows.length,
   };
 }

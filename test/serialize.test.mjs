@@ -221,3 +221,116 @@ test("nested binary values carry bytes too, and expand() honors maxBytes", () =>
   const next = inspector.expand(q.handle, { maxBytes: 3 });
   assert.deepEqual(next.entries[0].value.bytes, [1, 2, 3]);
 });
+
+const counting = () => {
+  const counter = { calls: 0 };
+  counter.define = (target, ...keys) => {
+    for (const key of keys) Object.defineProperty(target, key, { get: () => (counter.calls++, "x"), enumerable: true, configurable: true });
+    return target;
+  };
+  return counter;
+};
+const byKey = (p) => Object.fromEntries(p.entries.map((e) => [e.key, e.value]));
+
+test("own getters on array indices and array properties are not invoked", () => {
+  const c = counting();
+  const p = serialize(c.define([1, 2], 0, "extra"));
+  assert.equal(c.calls, 0);
+  assert.equal(byKey(p)["0"].type, "getter");
+  assert.equal(byKey(p)["1"].value, 2);
+  assert.equal(byKey(p).extra.type, "getter");
+});
+
+test("own getters on errors are not invoked, including through the engine's stack formatting", () => {
+  for (const keys of [["message", "extra"], ["name"], ["cause", "errors"], ["stack"]]) {
+    const c = counting();
+    const p = serialize(c.define(new Error("boom"), ...keys));
+    assert.equal(c.calls, 0, keys.join());
+    assert.equal(p.type, "error");
+    for (const key of keys) if (key !== "name" && key !== "stack") assert.equal(byKey(p)[key].type, "getter", key);
+  }
+  assert.match(serialize(new TypeError("plain")).source, /TypeError: plain\n\s+at /);
+});
+
+test("own `name`, `nodeType` and `Symbol.toStringTag` getters are not invoked", () => {
+  const c = counting();
+  serialize(c.define(function f() {}, "name"));
+  serialize(c.define({}, Symbol.toStringTag));
+  const Sneaky = class { static get name() { c.calls++; return "x"; } };
+  serialize(Sneaky);
+  assert.equal(serialize(new Sneaky()).name, "Object");
+  const saved = globalThis.Node;
+  delete globalThis.Node;
+  try {
+    serialize(c.define({}, "nodeType", "nodeName"));
+  } finally {
+    if (saved) globalThis.Node = saved;
+  }
+  assert.equal(c.calls, 0);
+});
+
+test("every string in a preview is bounded", () => {
+  const big = "a".repeat(100_000);
+  const thrower = new Proxy({}, { getPrototypeOf() { throw new Error(big); } });
+  class Named {}
+  Object.defineProperty(Named, "name", { value: big });
+  const values = {
+    message: new Error(big),
+    errorName: Object.assign(new Error("m"), { name: big }),
+    symbol: Symbol(big),
+    bigint: BigInt("9".repeat(100_000)),
+    key: { [big]: 1 },
+    symbolKey: { [Symbol(big)]: 1 },
+    url: new URL(`https://example.com/${big}`),
+    regexp: new RegExp(big),
+    params: new Function(Array.from({ length: 20_000 }, (_, i) => `p${i}`).join(","), ""),
+    fnName: Object.defineProperty(() => {}, "name", { value: big }),
+    instance: new Named(),
+    thrower,
+  };
+  for (const [label, value] of Object.entries(values)) {
+    const length = JSON.stringify(serialize(value, { maxString: 100, maxSource: 100 })).length;
+    assert.ok(length < 2000, `${label}: ${length}`);
+  }
+});
+
+test("function parameter defaults with parentheses are kept whole", () => {
+  const f = () => 1;
+  const g = () => 1;
+  const arrow = serialize((a = f()) => 1);
+  assert.equal(arrow.kind, "arrow");
+  assert.equal(arrow.text, "(a = f()) => …");
+  assert.equal(serialize(async (a = f(g()), b = ")") => a).text, 'async (a = f(g()), b = ")") => …');
+  assert.equal(serialize(function h(a, b = g(1)) {}).text, "ƒ h(a, b = g(1))");
+  assert.equal(serialize(function r(a = /[)(]/) {}).text, "ƒ r(a = /[)(]/)");
+  assert.equal(serialize({ m(a = (1 + 2) * 3) {} }.m).text, "ƒ m(a = (1 + 2) * 3)");
+  assert.equal(serialize((x) => x).text, "(x) => …");
+  assert.equal(serialize((x) => (x)).kind, "arrow");
+});
+
+test("toTable handles large data, and neither throws nor invokes own getters", () => {
+  const big = toTable(Array.from({ length: 200_000 }, (_, i) => [i]));
+  assert.equal(big.total, 200_000);
+  assert.deepEqual(big.columns, ["0"]);
+
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  assert.equal(toTable(proxy), undefined);
+  assert.equal(toTable([proxy]), undefined);
+  assert.equal(toTable([new Proxy({}, { ownKeys() { throw new Error("no"); } })]), undefined);
+
+  const c = counting();
+  assert.deepEqual(toTable([c.define({ a: 1 }, "b")]).rows, [[1, "(…)"]]);
+  assert.deepEqual(toTable([c.define([1], 1)]).rows, [[1, "(…)"]]);
+  assert.equal(toTable(c.define([{ a: 1 }], 1)), undefined);
+  assert.equal(toTable(c.define({ x: { a: 1 } }, "y")), undefined);
+  assert.equal(c.calls, 0);
+});
+
+test("promiseState clears its timer once the promise settles", async () => {
+  const timers = () => process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+  const before = timers();
+  await promiseState(Promise.resolve(1), { wait: 60_000 });
+  await promiseState(Promise.reject(new Error("r")), { wait: 60_000 });
+  assert.equal(timers(), before);
+});

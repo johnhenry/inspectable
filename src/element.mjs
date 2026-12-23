@@ -235,6 +235,14 @@ export class ValueInspector extends HTMLElementBase {
     const style = document.createElement("style");
     style.textContent = CSS;
     this.#root.append(style, document.createElement("div"));
+    // A property set before the element was defined is an own property that
+    // shadows the accessor: take it off and set it again through the setter.
+    for (const name of ["expand", "renderValue", "value"]) {
+      if (!Object.hasOwn(this, name)) continue;
+      const assigned = this[name];
+      delete this[name];
+      this[name] = assigned;
+    }
   }
 
   get value() {
