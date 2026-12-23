@@ -9,6 +9,7 @@
 - **Function text** is no longer cut short when a parameter default contains parentheses, and such arrow functions report `kind: "arrow"`.
 - **`promiseState()`** clears its timer once the promise settles, so a long `wait` no longer keeps Node running.
 - Dev only: happy-dom `^21.0.4` (#5).
+- All of the above: #6.
 
 ## 0.1.0 (2026-10-20)
 
