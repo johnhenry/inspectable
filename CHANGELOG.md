@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Own getters are not invoked on built-in kinds either.** `serialize()` called an own `source` or `flags` getter on a regexp, `href` on a URL, `size` on a Map or Set, `length`, `byteLength`, `byteOffset` or `buffer` on binary values, `toISOString` on a Date and `outerHTML` and others on a DOM element. The same goes for subclass overrides of these, an own or overridden `Symbol.iterator` on a Map or Set, and `toString` of an object used as an error's `name` or `message`. Built-in values are now read with their classes' own members, so the preview shows the real data. An object that only has the prototype of such a subclass, or a Proxy of a value whose class overrides these members, is `unreadable`. A getter that a subclass of Array or a typed array defines for an index reads as `getter`. An element with such a getter previews as an object that lists it (#8).
+- **A Map or Set is read up to `maxEntries`**; the rest is counted from its size. A subclass with an endless iterator used to hang the preview (#8).
+- An error `name` or `message` that is an object reads `(…)` in the error's text; the `message` entry shows it in full (#8).
+
 ## 0.2.0 (2026-12-26)
 
 Fixes from the 2026-12 audit (#6). A minor release because some previews and `toTable()` results look different; the API is the same.

@@ -204,3 +204,18 @@ test("properties set before the element is defined are applied on upgrade", () =
   assert.match(node.shadowRoot.textContent, /custom/);
   node.remove();
 });
+
+test("own getters on a DOM element are not invoked: it previews as an object that lists them", () => {
+  const el = document.createElement("p");
+  el.id = "a";
+  assert.equal(serialize(el).text, "<p#a>");
+  let calls = 0;
+  for (const key of ["nodeType", "nodeName", "id", "className", "outerHTML", "textContent"]) {
+    const own = document.createElement("p");
+    Object.defineProperty(own, key, { get: () => calls++, enumerable: true });
+    const p = serialize(own);
+    assert.equal(p.type, "object", key);
+    assert.equal(p.entries.find((e) => e.key === key).value.type, "getter", key);
+  }
+  assert.equal(calls, 0);
+});
