@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-26)
+
+Fixes from the 2026-12 audit (#6). A minor release because some previews and `toTable()` results look different; the API is the same.
 
 - **Own getters are no longer invoked** on array elements and properties, error properties (including while the engine formats the stack), function and constructor `name`, `Symbol.toStringTag`, or by `toTable()`.
 - **Previews are bounded** for error messages and names, symbols, bigints, object keys, URLs, regexps, function names and parameter lists, and `<threw …>` messages. `maxString` (or `maxSource` for parameter lists) cuts them, ending in `…`.
@@ -10,6 +12,7 @@
 - **`promiseState()`** clears its timer once the promise settles, so a long `wait` no longer keeps Node running.
 - Dev only: happy-dom `^21.0.4` (#5).
 - All of the above: #6.
+- **Upgrading:** `^0.1.0` doesn't reach `0.2.0`; change the range. Three things to check: an own getter now shows as `(…)` (`type: "getter"`) where its value was shown before; error text, bigints, regexps, URLs and object keys longer than `maxString` (default 2000) are cut, so raise `maxString` to see them whole; and `toTable()` returns `undefined` where it used to throw, so check the result instead of catching.
 
 ## 0.1.0 (2026-10-20)
 
