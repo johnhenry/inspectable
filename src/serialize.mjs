@@ -31,21 +31,93 @@
 
 const DEFAULTS = { depth: 1, maxEntries: 100, maxString: 2000, maxSource: 400, maxBytes: 256 };
 
-/** `{ byteLength, bytes, bytesMore }` for a binary value, `maxBytes` at most. */
-function binaryInfo(value, maxBytes) {
+const { apply } = Reflect;
+const TYPED_ARRAY = Object.getPrototypeOf(Int8Array);
+const URL_CLASS = globalThis.URL;
+const SHARED_BUFFER = globalThis.SharedArrayBuffer;
+const getter = (Class, key) => Class && Object.getOwnPropertyDescriptor(Class.prototype, key)?.get;
+
+// Built-in values are read with the members their classes had when this file
+// loaded, called on the value. An own accessor, a subclass override or an own
+// `Symbol.iterator` on the value is not run that way.
+const MAP = { size: getter(Map, "size"), items: Map.prototype.entries };
+const SET = { size: getter(Set, "size"), items: Set.prototype.values };
+const DATE = { getTime: Date.prototype.getTime, toISOString: Date.prototype.toISOString };
+const VIEW_KEYS = ["byteLength", "byteOffset", "buffer"];
+const members = (Class, keys) => Object.fromEntries(keys.map((key) => [key, getter(Class, key)]));
+const TYPED = members(TYPED_ARRAY, ["length", ...VIEW_KEYS]);
+const VIEW = members(DataView, VIEW_KEYS);
+const BUFFER = members(ArrayBuffer, ["byteLength"]);
+const SHARED = members(SHARED_BUFFER, ["byteLength"]);
+const URL_HREF = getter(URL_CLASS, "href");
+const REGEXP_SOURCE = getter(RegExp, "source");
+// The built-in `flags` getter reads each of these from the value, so it can't be used.
+const REGEXP_FLAGS = Object.entries({ hasIndices: "d", global: "g", ignoreCase: "i", multiline: "m", dotAll: "s", unicode: "u", unicodeSets: "v", sticky: "y" })
+  .map(([key, flag]) => ({ key, flag, get: getter(RegExp, key) }))
+  .filter(({ get }) => get);
+
+/**
+ * Read `value[key]` with a built-in getter. A Proxy, or an object that only
+ * has the class's prototype, makes the getter throw: then read the property
+ * itself (a Proxy may answer), unless it is an own accessor.
+ */
+function read(value, key, get) {
   try {
-    const isBuffer = value instanceof ArrayBuffer || (typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer);
-    const byteLength = value.byteLength;
+    return apply(get, value, []);
+  } catch (error) {
+    const found = ownValue(value, key);
+    if (found === GETTER) throw error;
+    return found;
+  }
+}
+
+/** Like `read`, for a method: what calling it returns. */
+function invoke(value, key, method) {
+  try {
+    return apply(method, value, []);
+  } catch (error) {
+    const found = ownValue(value, key);
+    if (found === GETTER || found === method) throw error;
+    return apply(found, value, []);
+  }
+}
+
+function regexpText(value) {
+  try {
+    return `/${apply(REGEXP_SOURCE, value, [])}/${REGEXP_FLAGS.map(({ flag, get }) => (apply(get, value, []) ? flag : "")).join("")}`;
+  } catch (error) {
+    const keys = ["source", "flags", "toString", Symbol.toPrimitive, ...REGEXP_FLAGS.map(({ key }) => key)];
+    if (keys.some((key) => isOwnAccessor(value, key))) throw error;
+    return String(value);
+  }
+}
+
+/** A Map's or Set's items; for a Proxy of one, what its own iteration gives. */
+function itemsOf(value, method) {
+  try {
+    return apply(method, value, []);
+  } catch (error) {
+    if (isOwnAccessor(value, Symbol.iterator)) throw error;
+    return value;
+  }
+}
+
+const isSharedBuffer = (value) => typeof SHARED_BUFFER === "function" && value instanceof SHARED_BUFFER;
+
+/** `{ byteLength, bytes, bytesMore }` for a binary value, `maxBytes` at most. */
+function binaryInfo(value, maxBytes, kind) {
+  try {
+    const byteLength = read(value, "byteLength", kind.byteLength);
     const count = Math.max(0, Math.min(byteLength, maxBytes));
     if (!count) return { byteLength };
-    const view = isBuffer ? new Uint8Array(value, 0, count) : new Uint8Array(value.buffer, value.byteOffset, count);
+    const view = kind.buffer
+      ? new Uint8Array(read(value, "buffer", kind.buffer), read(value, "byteOffset", kind.byteOffset), count)
+      : new Uint8Array(value, 0, count);
     return { byteLength, bytes: Array.from(view), ...(byteLength > count ? { bytesMore: byteLength - count } : {}) };
   } catch {
     return {}; // a detached buffer has nothing to read
   }
 }
-
-const TYPED_ARRAY = Object.getPrototypeOf(Int8Array);
 
 const ctorName = (value) => {
   try {
@@ -81,20 +153,25 @@ const ownValue = (obj, key) => {
 // time. That one is the engine's, not the value's.
 const STACK_GETTER = Object.getOwnPropertyDescriptor(new Error(), "stack")?.get;
 
+/** Text for a value that should be a string. An object's `toString` is its own code, so it isn't called. */
+const plainText = (value) => (isPlain(value) ? String(value) : "(…)");
+const isPlain = (value) => value !== GETTER && (value === null || (typeof value !== "object" && typeof value !== "function"));
+
 /** An error's stack, or "" when getting it would run an own getter. */
 function errorStack(error) {
   const desc = Object.getOwnPropertyDescriptor(error, "stack");
   if (desc && !("value" in desc) && desc.get !== STACK_GETTER) return "";
-  // Formatting the stack reads `name` and `message`.
-  if (isOwnAccessor(error, "name") || isOwnAccessor(error, "message")) return "";
-  return String(error.stack ?? "");
+  // Formatting the stack reads `name` and `message`, and makes strings of them.
+  if (!isPlain(ownValue(error, "name")) || !isPlain(ownValue(error, "message"))) return "";
+  return plainText(error.stack ?? "");
 }
 
 /** The `<threw …>` text of an unreadable value. */
 const threwText = (error, max) => {
   let message;
   try {
-    message = String(error?.message ?? error);
+    const own = typeof error === "object" && error !== null ? ownValue(error, "message") : error;
+    message = plainText(own ?? error);
   } catch {
     message = "?";
   }
@@ -170,11 +247,14 @@ const isModuleNamespace = (value) => {
   }
 };
 
+const ELEMENT_KEYS = ["nodeType", "nodeName", "id", "className", "outerHTML", "textContent"];
+
 const isElementLike = (value) =>
   typeof value === "object" &&
   value !== null &&
   typeof globalThis.Node === "function" &&
   value instanceof globalThis.Node &&
+  !ELEMENT_KEYS.some((key) => isOwnAccessor(value, key)) &&
   typeof value.nodeType === "number" &&
   typeof value.nodeName === "string";
 
@@ -223,20 +303,20 @@ export function createInspector(defaults = {}) {
       // Non-index own properties on arrays (rare, but shown like DevTools does).
       for (const key of Object.keys(value)) if (!/^\d+$/.test(key)) push(key, safeGet(value, key));
     } else if (type === "typedarray") {
-      const len = value.length;
+      const len = read(value, "length", TYPED.length);
       for (let i = 0; i < Math.min(len, limit); i++) push(String(i), value[i]);
       if (len > limit) more = len - limit;
-    } else if (type === "map") {
-      for (const [k, v] of value) {
-        if (out.length >= limit) {
-          more++;
-          continue;
+    } else if (type === "map" || type === "set") {
+      const kind = type === "map" ? MAP : SET;
+      const size = read(value, "size", kind.size);
+      if (size > 0 && limit > 0) {
+        for (const item of itemsOf(value, kind.items)) {
+          if (type === "map") out.push({ key: node(item[0], depth, seen, opts, scope), value: node(item[1], depth, seen, opts, scope) });
+          else push(String(out.length), item);
+          if (out.length >= limit) break;
         }
-        out.push({ key: node(k, depth, seen, opts, scope), value: node(v, depth, seen, opts, scope) });
       }
-    } else if (type === "set") {
-      let i = 0;
-      for (const v of value) push(String(i++), v);
+      more = Math.max(0, size - out.length);
     } else if (type === "error") {
       push("message", safeGet(value, "message"));
       const cause = safeGet(value, "cause");
@@ -336,39 +416,41 @@ export function createInspector(defaults = {}) {
         text = `${name === "Array" ? "" : name}[${size}]`;
       } else if (value instanceof Map) {
         type = "map";
-        size = value.size;
+        size = read(value, "size", MAP.size);
         text = `${name}(${size})`;
       } else if (value instanceof Set) {
         type = "set";
-        size = value.size;
+        size = read(value, "size", SET.size);
         text = `${name}(${size})`;
       } else if (value instanceof Date) {
         type = "date";
-        text = Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
+        text = Number.isNaN(invoke(value, "getTime", DATE.getTime)) ? "Invalid Date" : invoke(value, "toISOString", DATE.toISOString);
         return { type, text, name };
       } else if (value instanceof RegExp) {
-        return { type: "regexp", text: truncate(String(value), opts.maxString), name };
+        return { type: "regexp", text: truncate(regexpText(value), opts.maxString), name };
       } else if (value instanceof Error) {
         type = "error";
         const own = isOwnAccessor(value, "name") ? "" : value.name;
-        if (own) name = truncate(String(own), opts.maxString);
-        const message = ownValue(value, "message");
-        text = truncate(`${name}: ${message === GETTER ? "(…)" : message}`, opts.maxString);
+        if (own) name = truncate(plainText(own), opts.maxString);
+        text = truncate(`${name}: ${plainText(ownValue(value, "message"))}`, opts.maxString);
         extra = { source: truncate(errorStack(value), opts.maxSource * 4) };
       } else if (typeof Promise === "function" && value instanceof Promise) {
         // Its state can't be read synchronously; promiseState() can.
         return { type: "promise", text: "Promise", name };
       } else if (value instanceof TYPED_ARRAY) {
         type = "typedarray";
-        size = value.length;
+        size = read(value, "length", TYPED.length);
         text = `${name}(${size})`;
-        extra = binaryInfo(value, opts.maxBytes);
-      } else if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer)) {
-        return { type: "arraybuffer", text: `${name}(${value.byteLength})`, name, size: value.byteLength, ...binaryInfo(value, opts.maxBytes) };
+        extra = binaryInfo(value, opts.maxBytes, TYPED);
+      } else if (value instanceof ArrayBuffer || isSharedBuffer(value)) {
+        const kind = isSharedBuffer(value) ? SHARED : BUFFER;
+        const byteLength = read(value, "byteLength", kind.byteLength);
+        return { type: "arraybuffer", text: `${name}(${byteLength})`, name, size: byteLength, ...binaryInfo(value, opts.maxBytes, kind) };
       } else if (value instanceof DataView) {
-        return { type: "dataview", text: `DataView(${value.byteLength})`, name, size: value.byteLength, ...binaryInfo(value, opts.maxBytes) };
-      } else if (typeof URL === "function" && value instanceof URL) {
-        return { type: "url", text: truncate(value.href, opts.maxString), name };
+        const byteLength = read(value, "byteLength", VIEW.byteLength);
+        return { type: "dataview", text: `DataView(${byteLength})`, name, size: byteLength, ...binaryInfo(value, opts.maxBytes, VIEW) };
+      } else if (URL_HREF && value instanceof URL_CLASS) {
+        return { type: "url", text: truncate(plainText(read(value, "href", URL_HREF)), opts.maxString), name };
       } else if (value instanceof WeakMap || value instanceof WeakSet || (typeof WeakRef === "function" && value instanceof WeakRef)) {
         return { type: "weak", text: `${name} {}`, name };
       } else if (isModuleNamespace(value)) {
