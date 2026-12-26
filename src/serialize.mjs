@@ -86,7 +86,8 @@ function read(value, key, get) {
     const own = Object.getOwnPropertyDescriptor(value, key);
     if (!(own && "value" in own) && !leadsTo(value, key, get)) throw error;
     const found = own ? own.value : value[key];
-    if (key !== "buffer" && !isPlain(found)) throw error;
+    // Such a value can be anything; sizes must be numbers that JSON keeps.
+    if (key === "href" ? typeof found !== "string" : key !== "buffer" && !Number.isFinite(found)) throw error;
     return found;
   }
 }
@@ -457,6 +458,7 @@ export function createInspector(defaults = {}) {
       if (Array.isArray(value)) {
         type = "array";
         size = value.length;
+        if (!Number.isFinite(size)) throw new TypeError("length is not a finite number"); // from a Proxy
         text = `${name === "Array" ? "" : name}[${size}]`;
       } else if (value instanceof Map) {
         type = "map";
@@ -468,8 +470,8 @@ export function createInspector(defaults = {}) {
         text = `${name}(${size})`;
       } else if (value instanceof Date) {
         type = "date";
-        text = Number.isNaN(invoke(value, "getTime", DATE.getTime)) ? "Invalid Date" : invoke(value, "toISOString", DATE.toISOString);
-        return { type, text, name };
+        text = Number.isNaN(invoke(value, "getTime", DATE.getTime)) ? "Invalid Date" : plainText(invoke(value, "toISOString", DATE.toISOString));
+        return { type, text: truncate(text, opts.maxString), name };
       } else if (value instanceof RegExp) {
         return { type: "regexp", text: truncate(regexpText(value), opts.maxString), name };
       } else if (value instanceof Error) {
@@ -503,11 +505,17 @@ export function createInspector(defaults = {}) {
         size = Object.keys(value).length;
         text = `Module {${size} exports}`;
       } else if (isElementLike(value)) {
-        const el = value;
-        const tag = String(el.nodeName).toLowerCase();
-        const id = el.id ? `#${el.id}` : "";
-        const cls = typeof el.className === "string" && el.className ? `.${el.className.trim().split(/\s+/).join(".")}` : "";
-        return { type: "element", text: truncate(el.nodeType === 1 ? `<${tag}${id}${cls}>` : tag, opts.maxString), name, source: truncate(String(el.outerHTML ?? el.textContent ?? ""), opts.maxSource) };
+        // These can be something else than a string: an own property, a form's
+        // field named "id", or an SVG element's className.
+        const string = (key) => {
+          const found = value[key];
+          return typeof found === "string" ? found : "";
+        };
+        const tag = string("nodeName").toLowerCase();
+        const id = string("id");
+        const cls = string("className").trim();
+        text = value.nodeType === 1 ? `<${tag}${id && `#${id}`}${cls && `.${cls.split(/\s+/).join(".")}`}>` : tag;
+        return { type: "element", text: truncate(text, opts.maxString), name, source: truncate(string("outerHTML") || string("textContent"), opts.maxSource) };
       } else {
         let count = 0;
         try {

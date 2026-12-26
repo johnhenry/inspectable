@@ -421,6 +421,25 @@ test("an object that only has a subclass's prototype does not run the subclass's
   assert.equal(calls, 0);
 });
 
+test("a size or text that an object only pretends to have is a finite number or a string", () => {
+  const thing = { toString: () => assert.fail("called") };
+  const only = (Class, props) => Object.create(Class.prototype, Object.fromEntries(Object.entries(props).map(([key, value]) => [key, { value }])));
+  for (const bad of [5n, Infinity, -Infinity, NaN, "5", true, Symbol("s"), null, thing]) {
+    for (const [Class, key] of [[Map, "size"], [Set, "size"], [ArrayBuffer, "byteLength"], [SharedArrayBuffer, "byteLength"], [DataView, "byteLength"], [Uint8Array, "length"]]) {
+      assert.equal(serialize(only(Class, { [key]: bad })).type, "unreadable", `${Class.name} ${typeof bad}`);
+    }
+    cloneable(serialize(only(Uint8Array, { length: 1, byteLength: bad, byteOffset: bad, buffer: bad })));
+    cloneable(serialize(only(Uint8Array, { length: 1, byteLength: 1, byteOffset: bad, buffer: new ArrayBuffer(1) })));
+    const array = serialize(new Proxy([1], { get: (t, key) => (key === "length" ? bad : t[key]) }));
+    assert.equal(array.type, "unreadable");
+    cloneable(serialize(new Proxy(new Date(0), { get: () => () => bad })));
+    if (typeof bad !== "string") assert.equal(serialize(only(URL, { href: bad })).type, "unreadable");
+  }
+  const ok = serialize(only(ArrayBuffer, { byteLength: 5 }));
+  assert.equal(ok.size, 5);
+  cloneable(ok);
+});
+
 test("a getter that a subclass defines for an index is not invoked", () => {
   let calls = 0;
   class A extends Array { get 0() { calls++; return 1; } }
