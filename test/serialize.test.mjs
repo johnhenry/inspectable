@@ -384,6 +384,52 @@ test("a subclass that overrides an accessor or the iterator does not run", () =>
   assert.equal(calls, 0);
 });
 
+test("an object that only has a subclass's prototype does not run the subclass's code", () => {
+  let calls = 0;
+  const ran = () => {
+    calls++;
+    return 1;
+  };
+  const isKind = (Class, override) => {
+    const Sub = { Sub: class extends Class {} }.Sub;
+    for (const key of [...Reflect.ownKeys(Class.prototype), ...(Class === RegExp ? ["valueOf", Symbol.toPrimitive] : []), ...(Class === Uint8Array ? Reflect.ownKeys(Object.getPrototypeOf(Class.prototype)) : []), Symbol.iterator, "0"]) {
+      if (key !== "constructor" && key !== Symbol.toStringTag && (!override || override.includes(key))) Object.defineProperty(Sub.prototype, key, { get: ran, configurable: true });
+    }
+    return Sub;
+  };
+  for (const Class of [Map, Set, Date, RegExp, Uint8Array, ArrayBuffer, SharedArrayBuffer, DataView, URL]) {
+    const { prototype } = isKind(Class);
+    assert.equal(serialize(Object.create(prototype)).type, "unreadable", Class.name);
+    // The same behind a Proxy, and with data of its own where the class has getters.
+    assert.equal(serialize(new Proxy(Object.create(prototype), {})).type, "unreadable", Class.name);
+    const data = Object.fromEntries(["size", "length", "byteLength", "byteOffset"].map((key) => [key, { value: 2 }]));
+    for (const buffer of [undefined, { get length() { return ran(); }, get [Symbol.iterator]() { return ran(); } }]) serialize(Object.create(prototype, { ...data, buffer: { value: buffer } }), { depth: 2 });
+    // One override at a time: the other members are the built-in ones.
+    for (const key of Reflect.ownKeys(prototype)) if (key !== "constructor") serialize(Object.create(isKind(Class, [key]).prototype), { depth: 2 });
+    assert.equal(calls, 0, Class.name);
+  }
+  for (const Class of [Promise, WeakMap, WeakSet, WeakRef]) serialize(Object.create(isKind(Class).prototype), { depth: 2 });
+  assert.equal(calls, 0);
+
+  class Methods extends Date { getTime() { return ran(); } toISOString() { return ran(); } }
+  class Text extends RegExp { toString() { return ran(); } }
+  class Items extends Map { *[Symbol.iterator]() { ran(); } }
+  assert.equal(serialize(Object.create(Methods.prototype)).type, "unreadable");
+  assert.equal(serialize(Object.create(Text.prototype)).type, "unreadable");
+  serialize(Object.create(Items.prototype, { size: { value: 2 } }));
+  serialize(Object.create(Map.prototype, { size: { value: { toString: ran, valueOf: ran } } }));
+  assert.equal(calls, 0);
+});
+
+test("a getter that a subclass defines for an index is not invoked", () => {
+  let calls = 0;
+  class A extends Array { get 0() { calls++; return 1; } }
+  assert.equal(serialize(new A(1)).entries[0].value.type, "getter");
+  const own = Object.create(Uint8Array.prototype, { length: { value: 1 }, byteLength: { value: 1 }, 0: { get: () => calls++ } });
+  assert.equal(serialize(own).entries[0].value.type, "getter");
+  assert.equal(calls, 0);
+});
+
 test("large Maps and Sets stop at maxEntries and count the rest", () => {
   const p = serialize(new Map(Array.from({ length: 10 }, (_, i) => [i, i])), { maxEntries: 3 });
   assert.equal(p.entries.length, 3);

@@ -51,22 +51,42 @@ const BUFFER = members(ArrayBuffer, ["byteLength"]);
 const SHARED = members(SHARED_BUFFER, ["byteLength"]);
 const URL_HREF = getter(URL_CLASS, "href");
 const REGEXP_SOURCE = getter(RegExp, "source");
+const REGEXP_TEXT = { source: REGEXP_SOURCE, flags: getter(RegExp, "flags"), toString: RegExp.prototype.toString, valueOf: Object.prototype.valueOf };
 // The built-in `flags` getter reads each of these from the value, so it can't be used.
 const REGEXP_FLAGS = Object.entries({ hasIndices: "d", global: "g", ignoreCase: "i", multiline: "m", dotAll: "s", unicode: "u", unicodeSets: "v", sticky: "y" })
   .map(([key, flag]) => ({ key, flag, get: getter(RegExp, key) }))
   .filter(({ get }) => get);
 
-/**
- * Read `value[key]` with a built-in getter. A Proxy, or an object that only
- * has the class's prototype, makes the getter throw: then read the property
- * itself (a Proxy may answer), unless it is an own accessor.
- */
+// They throw for a Proxy of a built-in value, and for an object that only has
+// the prototype (`Object.create(Map.prototype)`). The two can't be told apart.
+// A Proxy may answer when the property itself is read, so that is tried next,
+// but only if it leads to the built-in member: an own accessor or an override
+// in a subclass is code that must not run.
+
+/** The descriptor that reading `value[key]` would use. */
+function lookup(value, key) {
+  for (let obj = value; obj !== null; obj = Object.getPrototypeOf(obj)) {
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (desc) return desc;
+  }
+  return undefined;
+}
+
+/** True when `value[key]` leads to `member`, a built-in getter or method (undefined: to nothing). */
+function leadsTo(value, key, member) {
+  const desc = lookup(value, key);
+  return desc ? member !== undefined && (desc.get ?? desc.value) === member : member === undefined;
+}
+
+/** Read `value[key]` with a built-in getter. */
 function read(value, key, get) {
   try {
     return apply(get, value, []);
   } catch (error) {
-    const found = ownValue(value, key);
-    if (found === GETTER) throw error;
+    const own = Object.getOwnPropertyDescriptor(value, key);
+    if (!(own && "value" in own) && !leadsTo(value, key, get)) throw error;
+    const found = own ? own.value : value[key];
+    if (key !== "buffer" && !isPlain(found)) throw error;
     return found;
   }
 }
@@ -76,8 +96,9 @@ function invoke(value, key, method) {
   try {
     return apply(method, value, []);
   } catch (error) {
-    const found = ownValue(value, key);
-    if (found === GETTER || found === method) throw error;
+    if (!leadsTo(value, key, method)) throw error;
+    const found = value[key];
+    if (found === method) throw error;
     return apply(found, value, []);
   }
 }
@@ -86,8 +107,9 @@ function regexpText(value) {
   try {
     return `/${apply(REGEXP_SOURCE, value, [])}/${REGEXP_FLAGS.map(({ flag, get }) => (apply(get, value, []) ? flag : "")).join("")}`;
   } catch (error) {
-    const keys = ["source", "flags", "toString", Symbol.toPrimitive, ...REGEXP_FLAGS.map(({ key }) => key)];
-    if (keys.some((key) => isOwnAccessor(value, key))) throw error;
+    // All that String() reads.
+    const builtIn = Object.keys(REGEXP_TEXT).every((key) => leadsTo(value, key, REGEXP_TEXT[key])) && REGEXP_FLAGS.every(({ key, get }) => leadsTo(value, key, get));
+    if (!builtIn || !leadsTo(value, Symbol.toPrimitive, undefined)) throw error;
     return String(value);
   }
 }
@@ -97,12 +119,25 @@ function itemsOf(value, method) {
   try {
     return apply(method, value, []);
   } catch (error) {
-    if (isOwnAccessor(value, Symbol.iterator)) throw error;
+    if (!leadsTo(value, Symbol.iterator, method)) throw error;
     return value;
   }
 }
 
 const isSharedBuffer = (value) => typeof SHARED_BUFFER === "function" && value instanceof SHARED_BUFFER;
+
+/** True for a real buffer. Anything else would make `new Uint8Array()` iterate it. */
+function isBuffer(value) {
+  for (const { byteLength } of [BUFFER, SHARED]) {
+    try {
+      apply(byteLength, value, []);
+      return true;
+    } catch {
+      // the other kind, or no buffer
+    }
+  }
+  return false;
+}
 
 /** `{ byteLength, bytes, bytesMore }` for a binary value, `maxBytes` at most. */
 function binaryInfo(value, maxBytes, kind) {
@@ -110,9 +145,9 @@ function binaryInfo(value, maxBytes, kind) {
     const byteLength = read(value, "byteLength", kind.byteLength);
     const count = Math.max(0, Math.min(byteLength, maxBytes));
     if (!count) return { byteLength };
-    const view = kind.buffer
-      ? new Uint8Array(read(value, "buffer", kind.buffer), read(value, "byteOffset", kind.byteOffset), count)
-      : new Uint8Array(value, 0, count);
+    const buffer = kind.buffer ? read(value, "buffer", kind.buffer) : value;
+    if (!isBuffer(buffer)) return { byteLength };
+    const view = new Uint8Array(buffer, kind.buffer ? read(value, "byteOffset", kind.byteOffset) : 0, count);
     return { byteLength, bytes: Array.from(view), ...(byteLength > count ? { bytesMore: byteLength - count } : {}) };
   } catch {
     return {}; // a detached buffer has nothing to read
@@ -292,27 +327,36 @@ export function createInspector(defaults = {}) {
         return { [UNREADABLE]: error };
       }
     };
+    // An index can lead to a getter that a subclass defines.
+    const item = (obj, key) => {
+      try {
+        const desc = lookup(obj, key);
+        return desc && !("value" in desc) ? GETTER : obj[key];
+      } catch (error) {
+        return { [UNREADABLE]: error };
+      }
+    };
     if (type === "array") {
       for (let i = 0; i < value.length; i++) {
         if (out.length >= limit) {
           more = value.length - i;
           break;
         }
-        push(String(i), i in value ? safeGet(value, i) : HOLE);
+        push(String(i), i in value ? item(value, i) : HOLE);
       }
       // Non-index own properties on arrays (rare, but shown like DevTools does).
       for (const key of Object.keys(value)) if (!/^\d+$/.test(key)) push(key, safeGet(value, key));
     } else if (type === "typedarray") {
       const len = read(value, "length", TYPED.length);
-      for (let i = 0; i < Math.min(len, limit); i++) push(String(i), value[i]);
+      for (let i = 0; i < Math.min(len, limit); i++) push(String(i), item(value, i));
       if (len > limit) more = len - limit;
     } else if (type === "map" || type === "set") {
       const kind = type === "map" ? MAP : SET;
       const size = read(value, "size", kind.size);
       if (size > 0 && limit > 0) {
-        for (const item of itemsOf(value, kind.items)) {
-          if (type === "map") out.push({ key: node(item[0], depth, seen, opts, scope), value: node(item[1], depth, seen, opts, scope) });
-          else push(String(out.length), item);
+        for (const each of itemsOf(value, kind.items)) {
+          if (type === "map") out.push({ key: node(each[0], depth, seen, opts, scope), value: node(each[1], depth, seen, opts, scope) });
+          else push(String(out.length), each);
           if (out.length >= limit) break;
         }
       }
