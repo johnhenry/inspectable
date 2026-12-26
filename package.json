@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/inspectable",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Preview any JavaScript value -- functions, cycles, Maps, errors, proxies -- as a small structured-clone-safe tree, so a value living in a Worker or iframe can be shown elsewhere; plus a <value-inspector> element with lazy expansion.",
   "type": "module",
   "main": "src/index.mjs",
