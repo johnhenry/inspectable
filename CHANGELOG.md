@@ -1,10 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-26)
+
+`serialize()` runs less of a value's own code. A minor release because a few unusual values preview differently; the API is the same.
 
 - **Own getters are not invoked on built-in kinds either.** `serialize()` called an own `source` or `flags` getter on a regexp, `href` on a URL, `size` on a Map or Set, `length`, `byteLength`, `byteOffset` or `buffer` on binary values, `toISOString` on a Date and `outerHTML` and others on a DOM element. The same goes for subclass overrides of these, an own or overridden `Symbol.iterator` on a Map or Set, and `toString` of an object used as an error's `name` or `message`. Built-in values are now read with their classes' own members, so the preview shows the real data. An object that only has the prototype of such a subclass, or a Proxy of a value whose class overrides these members, is `unreadable`. A getter that a subclass of Array or a typed array defines for an index reads as `getter`. An element with such a getter previews as an object that lists it (#8).
 - **A Map or Set is read up to `maxEntries`**; the rest is counted from its size. A subclass with an endless iterator used to hang the preview (#8).
 - An error `name` or `message` that is an object reads `(…)` in the error's text; the `message` entry shows it in full (#8).
+- **A size that is not a finite number makes the value `unreadable`.** An object that only has a built-in class's prototype could claim any size, and a Proxy of an array any length: a BigInt got into the preview, and `JSON.stringify` threw (#9).
+- **A DOM element's `id`, `className`, `outerHTML` and `textContent` are used only if they are strings.** An object there had its `toString` called. A form with a field named `id` now reads `<form>`, not `<form#[object HTMLInputElement]>` (#9).
+- **Upgrading:** `^0.2.0` doesn't reach `0.3.0`; change the range. Ordinary values preview as before. Two things to check: an object that only has the prototype of a built-in class or its subclass, or a Proxy of a value whose class overrides members such as `size`, can now be `unreadable`; and a DOM element with an own getter for its `id` or markup previews as an `object`.
 
 ## 0.2.0 (2026-12-26)
 

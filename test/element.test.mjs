@@ -205,6 +205,18 @@ test("properties set before the element is defined are applied on upgrade", () =
   node.remove();
 });
 
+test("an element's text uses only strings: an object as its id, class or markup is not converted", () => {
+  const thing = { toString: () => assert.fail("called") };
+  for (const key of ["id", "className", "outerHTML"]) {
+    const el = document.createElement("p");
+    el.textContent = "hi";
+    Object.defineProperty(el, key, { value: thing });
+    const p = serialize(el);
+    assert.equal(p.text, "<p>", key);
+    assert.equal(p.source, key === "outerHTML" ? "hi" : "<p>hi</p>", key);
+  }
+});
+
 test("own getters on a DOM element are not invoked: it previews as an object that lists them", () => {
   const el = document.createElement("p");
   el.id = "a";
